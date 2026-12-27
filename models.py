@@ -49,6 +49,15 @@ class SourceSpan:
     start_col: int = 0
     end_col: int = 0
 
+    def to_dict(self) -> dict[str, int]:
+        """Serialize the span to a JSON-friendly dictionary."""
+        return {
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "start_col": self.start_col,
+            "end_col": self.end_col,
+        }
+
 
 @dataclass
 class CFGNode:
@@ -70,7 +79,14 @@ class CFGNode:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the node to a JSON-friendly dictionary."""
-        raise NotImplementedError
+        return {
+            "id": self.id,
+            "kind": self.kind.value,
+            "source_snippet": self.source_snippet,
+            "span": self.span.to_dict() if self.span is not None else None,
+            "label": self.label,
+            "metadata": dict(self.metadata),
+        }
 
 
 @dataclass(frozen=True)
@@ -84,7 +100,12 @@ class CFGEdge:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the edge to a JSON-friendly dictionary."""
-        raise NotImplementedError
+        return {
+            "source_id": self.source_id,
+            "target_id": self.target_id,
+            "kind": self.kind.value,
+            "label": self.label,
+        }
 
 
 @dataclass
@@ -100,7 +121,10 @@ class ControlFlowGraph:
 
     def add_node(self, node: CFGNode) -> CFGNode:
         """Register a node in this graph."""
-        raise NotImplementedError
+        if node.id in self.nodes:
+            raise ValueError(f"Duplicate node id: {node.id!r}")
+        self.nodes[node.id] = node
+        return node
 
     def add_edge(
         self,
@@ -110,19 +134,38 @@ class ControlFlowGraph:
         label: str | None = None,
     ) -> CFGEdge:
         """Add a directed edge between two existing nodes."""
-        raise NotImplementedError
+        if source_id not in self.nodes:
+            raise KeyError(f"Unknown source node id: {source_id!r}")
+        if target_id not in self.nodes:
+            raise KeyError(f"Unknown target node id: {target_id!r}")
+        edge = CFGEdge(
+            source_id=source_id,
+            target_id=target_id,
+            kind=kind,
+            label=label,
+        )
+        if edge not in self.edges:
+            self.edges.append(edge)
+        return edge
 
     def successors(self, node_id: str) -> list[CFGEdge]:
         """Return all outgoing edges from ``node_id``."""
-        raise NotImplementedError
+        return [edge for edge in self.edges if edge.source_id == node_id]
 
     def predecessors(self, node_id: str) -> list[CFGEdge]:
         """Return all incoming edges to ``node_id``."""
-        raise NotImplementedError
+        return [edge for edge in self.edges if edge.target_id == node_id]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the entire CFG to a JSON-friendly dictionary."""
-        raise NotImplementedError
+        return {
+            "name": self.name,
+            "qualname": self.qualname,
+            "entry_id": self.entry_id,
+            "exit_id": self.exit_id,
+            "nodes": {node_id: node.to_dict() for node_id, node in self.nodes.items()},
+            "edges": [edge.to_dict() for edge in self.edges],
+        }
 
 
 @dataclass
@@ -139,8 +182,14 @@ class ProgramControlFlow:
 
     def all_graphs(self) -> list[ControlFlowGraph]:
         """Return the module CFG followed by all function/method CFGs."""
-        raise NotImplementedError
+        return [self.module_cfg, *self.functions.values()]
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the program's control flow graphs to a dictionary."""
-        raise NotImplementedError
+        return {
+            "source_path": str(self.source_path) if self.source_path is not None else None,
+            "module_cfg": self.module_cfg.to_dict(),
+            "functions": {
+                qualname: cfg.to_dict() for qualname, cfg in self.functions.items()
+            },
+        }

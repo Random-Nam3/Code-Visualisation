@@ -41,5 +41,6 @@ htmlcov/
 # Logs
 *.log
 
-# Local scratch / test file
+# Local scratch / test files
 test.py
+*.html
