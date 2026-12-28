@@ -97,15 +97,19 @@ class CFGEdge:
     target_id: str
     kind: EdgeKind = EdgeKind.FALLTHROUGH
     label: str | None = None
+    diff: str | None = None  # "added" | "removed" | "unchanged" | None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the edge to a JSON-friendly dictionary."""
-        return {
+        data: dict[str, Any] = {
             "source_id": self.source_id,
             "target_id": self.target_id,
             "kind": self.kind.value,
             "label": self.label,
         }
+        if self.diff is not None:
+            data["diff"] = self.diff
+        return data
 
 
 @dataclass
@@ -118,6 +122,7 @@ class ControlFlowGraph:
     exit_id: str
     nodes: dict[str, CFGNode] = field(default_factory=dict)
     edges: list[CFGEdge] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def add_node(self, node: CFGNode) -> CFGNode:
         """Register a node in this graph."""
@@ -132,6 +137,7 @@ class ControlFlowGraph:
         target_id: str,
         kind: EdgeKind = EdgeKind.FALLTHROUGH,
         label: str | None = None,
+        diff: str | None = None,
     ) -> CFGEdge:
         """Add a directed edge between two existing nodes."""
         if source_id not in self.nodes:
@@ -143,6 +149,7 @@ class ControlFlowGraph:
             target_id=target_id,
             kind=kind,
             label=label,
+            diff=diff,
         )
         if edge not in self.edges:
             self.edges.append(edge)
@@ -158,7 +165,7 @@ class ControlFlowGraph:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the entire CFG to a JSON-friendly dictionary."""
-        return {
+        data: dict[str, Any] = {
             "name": self.name,
             "qualname": self.qualname,
             "entry_id": self.entry_id,
@@ -166,6 +173,9 @@ class ControlFlowGraph:
             "nodes": {node_id: node.to_dict() for node_id, node in self.nodes.items()},
             "edges": [edge.to_dict() for edge in self.edges],
         }
+        if self.metadata:
+            data["metadata"] = dict(self.metadata)
+        return data
 
 
 @dataclass

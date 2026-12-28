@@ -190,9 +190,40 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       fill: var(--pill-bg);
     }
 
-    .cfg-node:hover .node-box {
+    .cfg-node.diff-added .node-box { fill: #123828; }
+    .cfg-node.diff-removed {
+      opacity: 0.78;
+    }
+    .cfg-node.diff-removed:hover {
+      opacity: 1;
+    }
+    .cfg-node.diff-removed .node-box {
+      fill: #3b151e;
+      stroke-dasharray: 5, 3;
+    }
+    .cfg-node.diff-removed .node-code {
+      fill: #d98d97;
+      text-decoration: line-through;
+    }
+    .cfg-node.diff-stripe-add .node-box { fill: url(#diff-stripe-add); }
+    .cfg-node.diff-stripe-remove .node-box { fill: url(#diff-stripe-remove); }
+    .cfg-node.diff-stripe-both .node-box { fill: url(#diff-stripe-both); }
+
+    .cfg-node:not(.diff-styled):hover .node-box {
       fill: var(--node-bg-hover);
       stroke-width: 1.75;
+    }
+
+    .cfg-node.diff-styled:hover .node-box {
+      stroke-width: 2;
+    }
+
+    .cfg-node.diff-unchanged {
+      opacity: 0.68;
+    }
+
+    .cfg-node.diff-unchanged:hover {
+      opacity: 1;
     }
 
     .cfg-node .node-code {
@@ -201,6 +232,23 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       fill: var(--text);
       white-space: pre;
     }
+
+    .cfg-node .node-code.diff-line-add { fill: #82ebba; }
+    .cfg-node .node-code.diff-line-remove {
+      fill: #f596a0;
+      text-decoration: line-through;
+    }
+
+    .diff-summary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--code-font);
+      font-size: 11px;
+    }
+    .diff-stat-add { color: #58b88a; }
+    .diff-stat-remove { color: #db6b75; }
+    .diff-stat-mod { color: #9ea8bd; }
 
     .cfg-node .node-line {
       font-family: var(--code-font);
@@ -229,6 +277,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       transition: opacity 0.12s ease, stroke-width 0.12s ease;
     }
 
+    .cfg-edge.diff-removed path { opacity: 0.72; }
+    .cfg-edge.diff-unchanged path { opacity: 0.45; }
     .cfg-edge.dimmed path { opacity: 0.16; }
     .cfg-edge.highlighted path {
       opacity: 1;
@@ -262,6 +312,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="canvas-wrap" id="canvas-wrap" title="Drag to pan · Scroll to zoom · Double-click to fit">
     <svg id="graph-svg" preserveAspectRatio="none">
+      <defs>
+        <pattern id="diff-stripe-add" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="28" height="28" fill="#181c24" />
+          <rect width="14" height="28" fill="#145238" />
+        </pattern>
+        <pattern id="diff-stripe-remove" width="28" height="28" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="28" height="28" fill="#181c24" />
+          <rect width="14" height="28" fill="#5e1d2b" />
+        </pattern>
+        <pattern id="diff-stripe-both" width="32" height="32" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="32" height="32" fill="#13151a" />
+          <rect x="0" width="14" height="32" fill="#145238" />
+          <rect x="16" width="14" height="32" fill="#5e1d2b" />
+        </pattern>
+      </defs>
       <defs id="svg-defs"></defs>
       <rect id="bg-rect" x="0" y="0" width="100%" height="100%" fill="var(--bg)" pointer-events="none" />
       <g id="viewport"></g>
@@ -335,9 +400,16 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       function initMarkers() {
         defs.innerHTML = "";
+        const markerColors = {};
         for (const [kind, style] of Object.entries(EDGE_STYLES)) {
+          markerColors[kind] = style.color;
+        }
+        markerColors["diff-added"] = "#58b88a";
+        markerColors["diff-removed"] = "#db6b75";
+
+        for (const [idKey, color] of Object.entries(markerColors)) {
           const marker = svgEl("marker", {
-            id: `arrow-${kind}`,
+            id: `arrow-${idKey}`,
             viewBox: "0 0 10 10",
             refX: "8.5",
             refY: "5",
@@ -346,7 +418,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
             orient: "auto-start-reverse",
           });
           marker.appendChild(
-            svgEl("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: style.color })
+            svgEl("path", { d: "M 0 1.5 L 8.5 5 L 0 8.5 z", fill: color })
           );
           defs.appendChild(marker);
         }
@@ -354,10 +426,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       function initScopeSelect() {
         scopeSelect.innerHTML = "";
-        for (const key of graphs.keys()) {
+        const prefixMap = { added: "+ ", removed: "- ", modified: "~ " };
+        for (const [key, cfg] of graphs.entries()) {
           const opt = document.createElement("option");
           opt.value = key;
-          opt.textContent = key;
+          const diffStatus = cfg.metadata && cfg.metadata.diff;
+          const prefix = prefixMap[diffStatus] || "";
+          opt.textContent = `${prefix}${key}`;
           scopeSelect.appendChild(opt);
         }
         scopeSelect.value = activeKey;
@@ -834,11 +909,54 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         };
       }
 
+      function getNodeDiffStyle(node) {
+        const diff = node.metadata && node.metadata.diff;
+        if (!diff) return null;
+        if (diff.status === "added") {
+          return { cls: "diff-added", stroke: "#48c78e", status: "added" };
+        }
+        if (diff.status === "removed") {
+          return { cls: "diff-removed", stroke: "#e05d6d", status: "removed" };
+        }
+        if (diff.status === "modified") {
+          if (diff.has_added && diff.has_removed) {
+            return { cls: "diff-stripe-both", stroke: "#d4a259", status: "modified" };
+          }
+          if (diff.has_added) {
+            return { cls: "diff-stripe-add", stroke: "#48c78e", status: "modified" };
+          }
+          if (diff.has_removed) {
+            return { cls: "diff-stripe-remove", stroke: "#d49a57", status: "modified" };
+          }
+        }
+        return { cls: null, stroke: null, status: "unchanged" };
+      }
+
       function renderGraph() {
         const cfg = graphs.get(activeKey);
         if (!cfg) return;
 
-        scopeMeta.textContent = `${Object.keys(cfg.nodes).length} nodes · ${cfg.edges.length} edges`;
+        const isDiffGraph =
+          Boolean(cfg.metadata && cfg.metadata.diff) ||
+          Object.values(cfg.nodes).some((n) => Boolean(n.metadata && n.metadata.diff));
+
+        if (isDiffGraph) {
+          let added = 0, removed = 0, modified = 0;
+          for (const n of Object.values(cfg.nodes)) {
+            const st = n.metadata && n.metadata.diff && n.metadata.diff.status;
+            if (st === "added") added++;
+            else if (st === "removed") removed++;
+            else if (st === "modified") modified++;
+          }
+          const parts = [];
+          if (added) parts.push(`<span class="diff-stat-add">+${added}</span>`);
+          if (removed) parts.push(`<span class="diff-stat-remove">-${removed}</span>`);
+          if (modified) parts.push(`<span class="diff-stat-mod">~${modified}</span>`);
+          if (!parts.length) parts.push(`<span>unchanged</span>`);
+          scopeMeta.innerHTML = `<span class="diff-summary">${parts.join("")}</span>`;
+        } else {
+          scopeMeta.textContent = `${Object.keys(cfg.nodes).length} nodes · ${cfg.edges.length} edges`;
+        }
         const layout = computeLayout(cfg);
         contentBounds = layout.bounds;
 
@@ -1108,18 +1226,35 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
           }
 
+          let edgeColor = style.color;
+          let markerKey = edge.kind in EDGE_STYLES ? edge.kind : "fallthrough";
+          let dash = style.dash;
+
+          if (edge.diff === "added") {
+            edgeColor = "#58b88a";
+            markerKey = "diff-added";
+            g.setAttribute("class", "cfg-edge diff-added");
+          } else if (edge.diff === "removed") {
+            edgeColor = "#db6b75";
+            markerKey = "diff-removed";
+            dash = dash || "4,3";
+            g.setAttribute("class", "cfg-edge diff-removed");
+          } else if (isDiffGraph && edge.diff === "unchanged") {
+            g.setAttribute("class", "cfg-edge diff-unchanged");
+          }
+
           const pathAttrs = {
             d,
-            stroke: style.color,
-            "marker-end": `url(#arrow-${edge.kind in EDGE_STYLES ? edge.kind : "fallthrough"})`,
+            stroke: edgeColor,
+            "marker-end": `url(#arrow-${markerKey})`,
           };
-          if (style.dash) pathAttrs["stroke-dasharray"] = style.dash;
+          if (dash) pathAttrs["stroke-dasharray"] = dash;
           g.appendChild(svgEl("path", pathAttrs));
           edgesGroup.appendChild(g);
 
           const labelText = formatEdgeLabel(edge);
           if (labelText && labelCandidates.length) {
-            placePlainLabel(labelCandidates, labelText, style.color, g);
+            placePlainLabel(labelCandidates, labelText, edgeColor, g);
           }
         });
 
@@ -1128,11 +1263,19 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           const p = layout.pos.get(id);
           if (!p) continue;
 
-          const stroke = NODE_STROKES[node.kind] || NODE_STROKES.block;
+          const diffStyle = getNodeDiffStyle(node);
+          const stroke = (diffStyle && diffStyle.stroke) || NODE_STROKES[node.kind] || NODE_STROKES.block;
+          const diffCls = diffStyle && diffStyle.cls;
           const isPill = node.kind === "entry" || node.kind === "exit";
           const classes = ["cfg-node"];
           if (isPill) classes.push("pill");
           if (p.hasJump) classes.push("clickable");
+          if (diffCls) {
+            classes.push("diff-styled", diffCls);
+          }
+          if (isDiffGraph && !isPill && diffStyle && diffStyle.status === "unchanged") {
+            classes.push("diff-unchanged");
+          }
 
           const g = svgEl("g", {
             class: classes.join(" "),
@@ -1173,9 +1316,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               })
             );
 
+            const diffLines = node.metadata && node.metadata.diff && node.metadata.diff.lines;
             p.lines.forEach((line, i) => {
+              let lineClass = "node-code";
+              if (diffLines && diffLines[i]) {
+                if (diffLines[i].op === "add") lineClass += " diff-line-add";
+                else if (diffLines[i].op === "remove") lineClass += " diff-line-remove";
+              }
               const t = svgEl("text", {
-                class: "node-code",
+                class: lineClass,
                 x: 13,
                 y: 23 + i * 18,
               });
