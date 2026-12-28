@@ -1,0 +1,97 @@
+{
+  "name": "code-visualisation",
+  "displayName": "Code Visualisation (Control Flow)",
+  "description": "Visualise Python control flow graphs and git diffs directly inside Antigravity IDE / VS Code.",
+  "version": "0.1.4",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeVisualisation.showControlFlow",
+        "title": "Show Control Flow",
+        "category": "Code Visualisation",
+        "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "codeVisualisation.showGitDiff",
+        "title": "Show Control Flow Diff (vs Git HEAD)",
+        "category": "Code Visualisation",
+        "icon": "$(diff)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "codeVisualisation.showControlFlow",
+          "when": "editorLangId == python && !isInDiffEditor",
+          "group": "navigation@100"
+        },
+        {
+          "command": "codeVisualisation.showGitDiff",
+          "when": "editorLangId == python",
+          "group": "navigation@101"
+        }
+      ],
+      "scm/resourceState/context": [
+        {
+          "command": "codeVisualisation.showGitDiff",
+          "when": "resourceExtname == .py",
+          "group": "inline@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "codeVisualisation.showControlFlow",
+          "when": "resourceExtname == .py",
+          "group": "navigation@100"
+        },
+        {
+          "command": "codeVisualisation.showGitDiff",
+          "when": "resourceExtname == .py",
+          "group": "navigation@101"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Code Visualisation",
+      "properties": {
+        "codeVisualisation.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Path to the Python 3 interpreter used to build control flow graphs."
+        },
+        "codeVisualisation.autoRefreshOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically refresh open control flow panels when the Python file is saved."
+        },
+        "codeVisualisation.gitDiffRef": {
+          "type": "string",
+          "default": "HEAD",
+          "description": "Default git revision to diff against when showing control flow diffs."
+        },
+        "codeVisualisation.onAssistantStop": {
+          "type": "string",
+          "enum": [
+            "autoOpen",
+            "notify",
+            "off"
+          ],
+          "default": "autoOpen",
+          "description": "Action to take when the Antigravity assistant finishes a turn with changed Python files: automatically open the diff view, show a notification, or do nothing."
+        }
+      }
+    }
+  }
+}

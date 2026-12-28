@@ -238,6 +238,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       fill: #f596a0;
       text-decoration: line-through;
     }
+    .cfg-node .node-code.diff-line-muted { fill: var(--text-muted); }
 
     .diff-summary {
       display: inline-flex;
@@ -373,14 +374,24 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         graphs.set(qualname, cfg);
       }
 
+      const vscodeApi = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+      const savedState = vscodeApi ? vscodeApi.getState() : null;
       const allKeys = Array.from(graphs.keys());
-      let activeKey = allKeys.length > 1 ? allKeys[1] : allKeys[0];
+      const firstChangedKey = allKeys.find((k) => {
+        const d = graphs.get(k).metadata && graphs.get(k).metadata.diff;
+        return d && d !== "unchanged";
+      });
+      let activeKey =
+        savedState && savedState.activeKey && graphs.has(savedState.activeKey)
+          ? savedState.activeKey
+          : firstChangedKey || (allKeys.length > 1 ? allKeys[1] : allKeys[0]);
 
-      // Viewport transform state.
+      // Viewport transform & node expand/collapse state.
       let scale = 1;
       let tx = 0;
       let ty = 0;
       let contentBounds = { width: 800, height: 600 };
+      const expandedNodes = new Set();
 
       const svg = document.getElementById("graph-svg");
       const defs = document.getElementById("svg-defs");
@@ -438,12 +449,100 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         scopeSelect.value = activeKey;
       }
 
-      function getNodeDisplayLines(node) {
+      function clipLine(line, maxChars = 60) {
+        return line.length > maxChars ? line.slice(0, maxChars - 3) + "..." : line;
+      }
+
+      function expandKey(nodeId) {
+        return `${activeKey}::${nodeId}`;
+      }
+
+      function getNodeDisplayInfo(node) {
         if (node.kind === "entry" || node.kind === "exit") {
-          return [node.label || node.kind.toUpperCase()];
+          return {
+            lines: [{ text: node.label || node.kind.toUpperCase(), op: "equal" }],
+            collapsible: false,
+            expanded: false,
+          };
         }
+        const diffLines = node.metadata && node.metadata.diff && node.metadata.diff.lines;
+        const MAX_LINES = 16;
+        const isExpanded = expandedNodes.has(expandKey(node.id));
+        const maxChars = isExpanded ? 110 : 60;
+
+        if (Array.isArray(diffLines) && diffLines.length > 0) {
+          const collapsible = diffLines.length > MAX_LINES;
+          if (!collapsible || isExpanded) {
+            const entries = diffLines.map((d) => ({
+              text: clipLine((d.op === "add" ? "+ " : d.op === "remove" ? "- " : "  ") + d.text, maxChars),
+              op: d.op,
+            }));
+            if (collapsible && isExpanded) {
+              entries.push({ text: "▲ double-click to collapse", op: "muted" });
+            }
+            return {
+              lines: entries.length ? entries : [{ text: "", op: "equal" }],
+              collapsible,
+              expanded: isExpanded,
+            };
+          }
+
+          // Collapsed diff node: keep changed lines + 1 line of surrounding context.
+          let entries = [];
+          const keep = new Array(diffLines.length).fill(false);
+          for (let i = 0; i < diffLines.length; i++) {
+            if (diffLines[i].op !== "equal") {
+              if (i > 0) keep[i - 1] = true;
+              keep[i] = true;
+              if (i + 1 < diffLines.length) keep[i + 1] = true;
+            }
+          }
+          let skipped = 0;
+          for (let i = 0; i < diffLines.length; i++) {
+            if (keep[i]) {
+              if (skipped > 0) {
+                entries.push({ text: `  … (${skipped} unchanged lines)`, op: "muted" });
+                skipped = 0;
+              }
+              const d = diffLines[i];
+              entries.push({
+                text: clipLine((d.op === "add" ? "+ " : d.op === "remove" ? "- " : "  ") + d.text, maxChars),
+                op: d.op,
+              });
+            } else {
+              skipped++;
+            }
+          }
+          if (skipped > 0) {
+            entries.push({ text: `  … (${skipped} unchanged lines)`, op: "muted" });
+          }
+          if (entries.length > MAX_LINES - 1) {
+            const hidden = entries.length - (MAX_LINES - 2);
+            entries = entries.slice(0, MAX_LINES - 2);
+            entries.push({ text: `  … (+${hidden} more lines)`, op: "muted" });
+          }
+          entries.push({ text: "▼ double-click to expand", op: "muted" });
+          return {
+            lines: entries.length ? entries : [{ text: "", op: "equal" }],
+            collapsible: true,
+            expanded: false,
+          };
+        }
+
         const raw = node.source_snippet || node.label || node.id;
-        return raw.split("\n").map((line) => (line.length > 60 ? line.slice(0, 57) + "..." : line));
+        const rawLines = raw.split("\n");
+        const collapsible = rawLines.length > MAX_LINES;
+        if (!collapsible || isExpanded) {
+          const entries = rawLines.map((l) => ({ text: clipLine(l, maxChars), op: "equal" }));
+          if (collapsible && isExpanded) {
+            entries.push({ text: "▲ double-click to collapse", op: "muted" });
+          }
+          return { lines: entries, collapsible, expanded: isExpanded };
+        }
+
+        const shown = rawLines.slice(0, MAX_LINES - 2).map((l) => ({ text: clipLine(l, maxChars), op: "equal" }));
+        shown.push({ text: `… (+${rawLines.length - (MAX_LINES - 2)} more lines · double-click to expand)`, op: "muted" });
+        return { lines: shown, collapsible: true, expanded: false };
       }
 
       function formatSpan(span) {
@@ -724,24 +823,26 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         const LINE_H = 18;
         for (const id of nodeIds) {
           const node = cfg.nodes[id];
-          const lines = getNodeDisplayLines(node);
+          const info = getNodeDisplayInfo(node);
+          const lines = info.lines;
           if (node.kind === "entry" || node.kind === "exit") {
-            const w = Math.max(120, Math.min(320, lines[0].length * 7.2 + 34));
-            dims.set(id, { w, h: 32, lines, spanText: "", hasJump: false, isDummy: false });
+            const w = Math.max(120, Math.min(320, lines[0].text.length * 7.2 + 34));
+            dims.set(id, { w, h: 32, lines, spanText: "", hasJump: false, collapsible: false, expanded: false, isDummy: false });
           } else {
             const spanText = formatSpan(node.span);
             const hasJump = Boolean(node.metadata && node.metadata.defines && graphs.has(node.metadata.defines));
             const rightBadgeW = (spanText ? spanText.length * 6.4 + 14 : 0) + (hasJump ? 16 : 0);
-            const firstLineW = lines[0].length * CHAR_W + rightBadgeW;
-            const otherLinesW = lines.slice(1).reduce((m, s) => Math.max(m, s.length * CHAR_W), 0);
+            const firstLineW = lines[0].text.length * CHAR_W + rightBadgeW;
+            const otherLinesW = lines.slice(1).reduce((m, s) => Math.max(m, s.text.length * CHAR_W), 0);
             const contentW = Math.max(firstLineW, otherLinesW);
-            const w = Math.max(140, Math.min(480, contentW + 28));
+            const maxW = info.expanded ? 860 : 480;
+            const w = Math.max(140, Math.min(maxW, contentW + 28));
             const h = lines.length * LINE_H + 20;
-            dims.set(id, { w, h, lines, spanText, hasJump, isDummy: false });
+            dims.set(id, { w, h, lines, spanText, hasJump, collapsible: info.collapsible, expanded: info.expanded, isDummy: false });
           }
         }
         for (const did of isDummy) {
-          dims.set(did, { w: 26, h: 0, lines: [], spanText: "", hasJump: false, isDummy: true });
+          dims.set(did, { w: 26, h: 0, lines: [], spanText: "", hasJump: false, collapsible: false, expanded: false, isDummy: true });
         }
 
         const backCountByLayer = new Array(layers.length).fill(0);
@@ -839,6 +940,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               lines: d.lines,
               spanText: d.spanText,
               hasJump: d.hasJump,
+              collapsible: d.collapsible,
+              expanded: d.expanded,
               isDummy: d.isDummy,
             });
           }
@@ -1267,9 +1370,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
           const stroke = (diffStyle && diffStyle.stroke) || NODE_STROKES[node.kind] || NODE_STROKES.block;
           const diffCls = diffStyle && diffStyle.cls;
           const isPill = node.kind === "entry" || node.kind === "exit";
+          const canReveal = Boolean(vscodeApi && node.span && (!diffStyle || diffStyle.status !== "removed"));
           const classes = ["cfg-node"];
           if (isPill) classes.push("pill");
-          if (p.hasJump) classes.push("clickable");
+          if (p.hasJump || p.collapsible || canReveal) classes.push("clickable");
           if (diffCls) {
             classes.push("diff-styled", diffCls);
           }
@@ -1301,7 +1405,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               y: p.h / 2 + 4,
               "text-anchor": "middle",
             });
-            label.textContent = p.lines[0];
+            label.textContent = p.lines[0].text;
             g.appendChild(label);
           } else {
             g.appendChild(
@@ -1316,19 +1420,17 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               })
             );
 
-            const diffLines = node.metadata && node.metadata.diff && node.metadata.diff.lines;
-            p.lines.forEach((line, i) => {
+            p.lines.forEach((entry, i) => {
               let lineClass = "node-code";
-              if (diffLines && diffLines[i]) {
-                if (diffLines[i].op === "add") lineClass += " diff-line-add";
-                else if (diffLines[i].op === "remove") lineClass += " diff-line-remove";
-              }
+              if (entry.op === "add") lineClass += " diff-line-add";
+              else if (entry.op === "remove") lineClass += " diff-line-remove";
+              else if (entry.op === "muted") lineClass += " diff-line-muted";
               const t = svgEl("text", {
                 class: lineClass,
                 x: 13,
                 y: 23 + i * 18,
               });
-              t.textContent = line;
+              t.textContent = entry.text;
               g.appendChild(t);
             });
 
@@ -1360,6 +1462,32 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
               g.addEventListener("click", (ev) => {
                 ev.stopPropagation();
                 selectGraph(node.metadata.defines);
+              });
+            } else if (canReveal) {
+              g.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                vscodeApi.postMessage({
+                  type: "revealLine",
+                  startLine: node.span.start_line,
+                  endLine: node.span.end_line,
+                });
+              });
+            }
+            if (p.collapsible) {
+              const titleEl = svgEl("title");
+              titleEl.textContent = p.expanded ? "Double-click to collapse" : "Double-click to expand";
+              g.appendChild(titleEl);
+
+              g.addEventListener("dblclick", (ev) => {
+                ev.stopPropagation();
+                const key = expandKey(id);
+                if (expandedNodes.has(key)) {
+                  expandedNodes.delete(key);
+                } else {
+                  expandedNodes.add(key);
+                }
+                renderGraph();
+                updateViewBox();
               });
             }
           }
@@ -1461,6 +1589,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       function selectGraph(key) {
         if (!graphs.has(key)) return;
         activeKey = key;
+        if (vscodeApi) vscodeApi.setState({ activeKey: key });
         scopeSelect.value = key;
         renderGraph();
         fitToView();
