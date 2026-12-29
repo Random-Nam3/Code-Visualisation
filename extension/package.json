@@ -2,7 +2,7 @@
   "name": "code-visualisation",
   "displayName": "Code Visualisation (Control Flow)",
   "description": "Visualise Python control flow graphs and git diffs directly inside Antigravity IDE / VS Code.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "local",
   "engines": {
     "vscode": "^1.85.0"
@@ -24,10 +24,16 @@
         "icon": "$(type-hierarchy-sub)"
       },
       {
+        "command": "codeVisualisation.showLastTurnDiff",
+        "title": "Show Last Turn Control Flow Diff",
+        "category": "Code Visualisation",
+        "icon": "$(diff)"
+      },
+      {
         "command": "codeVisualisation.showGitDiff",
         "title": "Show Control Flow Diff (vs Git HEAD)",
         "category": "Code Visualisation",
-        "icon": "$(diff)"
+        "icon": "$(git-compare)"
       }
     ],
     "menus": {
@@ -38,7 +44,7 @@
           "group": "navigation@100"
         },
         {
-          "command": "codeVisualisation.showGitDiff",
+          "command": "codeVisualisation.showLastTurnDiff",
           "when": "editorLangId == python",
           "group": "navigation@101"
         }
@@ -57,9 +63,14 @@
           "group": "navigation@100"
         },
         {
-          "command": "codeVisualisation.showGitDiff",
+          "command": "codeVisualisation.showLastTurnDiff",
           "when": "resourceExtname == .py",
           "group": "navigation@101"
+        },
+        {
+          "command": "codeVisualisation.showGitDiff",
+          "when": "resourceExtname == .py",
+          "group": "navigation@102"
         }
       ]
     },

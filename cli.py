@@ -64,6 +64,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Git revision to diff against when --mode=diff (default: HEAD).",
     )
     parser.add_argument(
+        "--old-file",
+        help="Path to the baseline Python source file for --mode=diff (overrides --ref).",
+    )
+    parser.add_argument(
+        "--new-file",
+        help="Path to the updated Python source file (overrides --file/--stdin).",
+    )
+    parser.add_argument(
+        "--title",
+        help="Optional custom HTML page title.",
+    )
+    parser.add_argument(
         "--stdin",
         action="store_true",
         help="Read the current Python source from stdin instead of disk.",
@@ -75,21 +87,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     file_path = Path(args.file)
-    source = sys.stdin.read() if args.stdin else file_path.read_text(encoding="utf-8")
+    if args.new_file:
+        source = Path(args.new_file).read_text(encoding="utf-8", errors="replace")
+    elif args.stdin:
+        source = sys.stdin.read()
+    else:
+        source = file_path.read_text(encoding="utf-8", errors="replace")
 
     if args.mode == "diff":
-        old_source = _read_git_revision(file_path, args.ref)
+        if args.old_file:
+            old_source = Path(args.old_file).read_text(encoding="utf-8", errors="replace")
+            default_title = f"Control Flow Diff (Last Turn) — {file_path.name}"
+        else:
+            old_source = _read_git_revision(file_path, args.ref)
+            default_title = f"Control Flow Diff ({args.ref}) — {file_path.name}"
         program = diff_control_flow(
             old_source,
             source,
             module_name=file_path.stem,
             source_path=file_path,
         )
-        title = f"Control Flow Diff ({args.ref}) — {file_path.name}"
+        title = args.title or default_title
     else:
         program = extract_control_flow(source, module_name=file_path.stem)
         program.source_path = file_path
-        title = f"Control Flow — {file_path.name}"
+        title = args.title or f"Control Flow — {file_path.name}"
 
     html_output = render_html(program, title=title)
     if args.output:

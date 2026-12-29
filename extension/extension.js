@@ -26,14 +26,26 @@ function log(message) {
   }
 }
 
-/** @type {Map<string, { panel: vscode.WebviewPanel, uri: vscode.Uri, mode: "cfg" | "diff" }>} */
+/**
+ * @typedef {{ beforeBlob: string, afterBlob: string, status?: string }} TurnDiffSpec
+ * @typedef {{
+ *   panel: vscode.WebviewPanel,
+ *   uri: vscode.Uri,
+ *   mode: "cfg" | "diff" | "turnDiff",
+ *   turnDiff?: TurnDiffSpec | null,
+ *   renderSeq: number,
+ *   disposed: boolean
+ * }} PanelEntry
+ */
+
+/** @type {Map<string, PanelEntry>} */
 const activePanels = new Map();
 
 /** @type {number} */
 let lastHandledEventTs = 0;
 
-/** @type {string[]} */
-let lastChangedPyFiles = [];
+/** @type {{ timestamp: number, workspace?: string, files: string[], diffs: Record<string, TurnDiffSpec> } | null} */
+let lastTurnEvent = null;
 
 /**
  * Resolve the directory containing cli.py and the Python CFG modules.
@@ -57,22 +69,41 @@ function resolvePythonDir(context) {
 }
 
 /**
- * Run cli.py with the given source text on stdin and resolve to the HTML string.
+ * Run cli.py and resolve to the generated HTML string.
  */
-function generateHtml(context, filePath, sourceText, mode, gitRef) {
+function generateHtml(context, filePath, sourceText, mode, options = {}) {
   return new Promise((resolve, reject) => {
     const config = vscode.workspace.getConfiguration("codeVisualisation");
     const pythonPath = config.get("pythonPath") || "python3";
     const pyDir = resolvePythonDir(context);
     const cliScript = path.join(pyDir, "cli.py");
 
-    const args = [cliScript, "--file", filePath, "--mode", mode, "--stdin"];
-    if (mode === "diff" && gitRef) {
-      args.push("--ref", gitRef);
+    const cliMode = mode === "cfg" ? "cfg" : "diff";
+    const args = [cliScript, "--file", filePath, "--mode", cliMode];
+    const useStdin = !options.newFile;
+
+    if (options.oldFile) {
+      args.push("--old-file", options.oldFile);
+    } else if (cliMode === "diff" && options.gitRef) {
+      args.push("--ref", options.gitRef);
     }
 
+    if (options.newFile) {
+      args.push("--new-file", options.newFile);
+    } else {
+      args.push("--stdin");
+    }
+
+    if (options.title) {
+      args.push("--title", options.title);
+    }
+
+    const cwd = fs.existsSync(path.dirname(filePath))
+      ? path.dirname(filePath)
+      : os.homedir();
+
     const child = spawn(pythonPath, args, {
-      cwd: path.dirname(filePath),
+      cwd,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
     });
 
@@ -98,7 +129,9 @@ function generateHtml(context, filePath, sourceText, mode, gitRef) {
       }
     });
 
-    child.stdin.write(sourceText, "utf8");
+    if (useStdin) {
+      child.stdin.write(sourceText || "", "utf8");
+    }
     child.stdin.end();
   });
 }
@@ -150,23 +183,53 @@ function renderErrorHtml(title, message) {
 </html>`;
 }
 
-async function resolveTargetDocument(resourceArg) {
-  if (resourceArg instanceof vscode.Uri) {
-    return vscode.workspace.openTextDocument(resourceArg);
+function getTurnDiffForFile(filePath) {
+  if (!lastTurnEvent || !lastTurnEvent.diffs || typeof lastTurnEvent.diffs !== "object") {
+    return null;
   }
-  // Source Control (scm/resourceState/context) passes a SourceControlResourceState.
-  if (resourceArg && resourceArg.resourceUri instanceof vscode.Uri) {
-    return vscode.workspace.openTextDocument(resourceArg.resourceUri);
-  }
-  const editor = vscode.window.activeTextEditor;
-  if (editor) {
-    return editor.document;
+  const target = path.resolve(filePath);
+  for (const [k, spec] of Object.entries(lastTurnEvent.diffs)) {
+    if (path.resolve(k) !== target) continue;
+    if (
+      spec &&
+      typeof spec.beforeBlob === "string" &&
+      typeof spec.afterBlob === "string" &&
+      fs.existsSync(spec.beforeBlob) &&
+      fs.existsSync(spec.afterBlob)
+    ) {
+      return spec;
+    }
   }
   return null;
 }
 
+function resolveTargetUri(resourceArg) {
+  if (resourceArg instanceof vscode.Uri) {
+    return resourceArg;
+  }
+  // Source Control (scm/resourceState/context) passes a SourceControlResourceState.
+  if (resourceArg && resourceArg.resourceUri instanceof vscode.Uri) {
+    return resourceArg.resourceUri;
+  }
+  const editor = vscode.window.activeTextEditor;
+  if (editor) {
+    return editor.document.uri;
+  }
+  return null;
+}
+
+async function resolveTargetDocument(resourceArg) {
+  const uri = resolveTargetUri(resourceArg);
+  if (!uri) return null;
+  return vscode.workspace.openTextDocument(uri);
+}
+
 async function revealLineRange(uri, startLine, endLine) {
   try {
+    if (!fs.existsSync(uri.fsPath)) {
+      vscode.window.showInformationMessage("This file no longer exists on disk.");
+      return;
+    }
     const doc = await vscode.workspace.openTextDocument(uri);
     const existingEditor = vscode.window.visibleTextEditors.find(
       (ed) => ed.document.uri.toString() === uri.toString()
@@ -187,73 +250,144 @@ async function revealLineRange(uri, startLine, endLine) {
   }
 }
 
-async function updatePanel(context, entry) {
+async function updatePanel(context, entry, options = {}) {
   const { panel, uri, mode } = entry;
   const config = vscode.workspace.getConfiguration("codeVisualisation");
   const gitRef = config.get("gitDiffRef") || "HEAD";
   const filePath = uri.fsPath;
+  const fileName = path.basename(filePath);
+  const preferDisk = Boolean(options.preferDisk);
+
+  entry.renderSeq = (entry.renderSeq || 0) + 1;
+  const seq = entry.renderSeq;
+
+  if (mode === "turnDiff") {
+    const turnDiff = entry.turnDiff || getTurnDiffForFile(filePath);
+    if (!turnDiff || !fs.existsSync(turnDiff.beforeBlob) || !fs.existsSync(turnDiff.afterBlob)) {
+      if (!entry.disposed && seq === entry.renderSeq) {
+        panel.webview.html = renderErrorHtml(
+          "No last-turn diff available",
+          `No recent turn diff snapshot found for ${fileName}.`
+        );
+      }
+      return;
+    }
+
+    try {
+      log(`updatePanel(mode=turnDiff, file=${fileName}, status=${turnDiff.status || "modified"})`);
+      const html = await generateHtml(context, filePath, "", "turnDiff", {
+        oldFile: turnDiff.beforeBlob,
+        newFile: turnDiff.afterBlob,
+        title: `Control Flow Diff (Last Turn) — ${fileName}`,
+      });
+      if (!entry.disposed && seq === entry.renderSeq) {
+        panel.webview.html = `${html}\n<!-- refresh:${Date.now()} -->`;
+      }
+    } catch (err) {
+      log(`updatePanel(mode=turnDiff) failed: ${err.message}`);
+      if (!entry.disposed && seq === entry.renderSeq) {
+        panel.webview.html = renderErrorHtml("Unable to build Last Turn Control Flow Diff", err.message);
+      }
+    }
+    return;
+  }
 
   let sourceText;
   try {
     const openDoc = vscode.workspace.textDocuments.find(
       (d) => d.uri.toString() === uri.toString()
     );
-    // Only read from the editor buffer if the user has unsaved edits;
-    // otherwise read fresh from disk so external/git changes are never stale.
-    sourceText =
-      openDoc && openDoc.isDirty
-        ? openDoc.getText()
-        : fs.readFileSync(filePath, "utf8");
+    const useBuffer = !preferDisk && openDoc && openDoc.isDirty;
+    sourceText = useBuffer
+      ? openDoc.getText()
+      : fs.readFileSync(filePath, "utf8");
+    log(`updatePanel(mode=${mode}, file=${fileName}, source=${useBuffer ? "buffer" : "disk"})`);
   } catch (err) {
-    panel.webview.html = renderErrorHtml("Unable to read file", err.message);
+    if (!entry.disposed && seq === entry.renderSeq) {
+      panel.webview.html = renderErrorHtml("Unable to read file", err.message);
+    }
     return;
   }
 
   try {
-    const html = await generateHtml(context, filePath, sourceText, mode, gitRef);
-    // Append a unique comment so VS Code never skips re-rendering the webview.
-    panel.webview.html = `${html}\n<!-- refresh:${Date.now()} -->`;
+    const html = await generateHtml(context, filePath, sourceText, mode, { gitRef });
+    if (!entry.disposed && seq === entry.renderSeq) {
+      // Append a unique comment so VS Code never skips re-rendering the webview.
+      panel.webview.html = `${html}\n<!-- refresh:${Date.now()} -->`;
+    }
   } catch (err) {
+    log(`updatePanel(mode=${mode}) failed: ${err.message}`);
     const label =
       mode === "diff"
         ? `Unable to build Control Flow Diff (vs ${gitRef})`
         : "Unable to build Control Flow Graph";
-    panel.webview.html = renderErrorHtml(label, err.message);
+    if (!entry.disposed && seq === entry.renderSeq) {
+      panel.webview.html = renderErrorHtml(label, err.message);
+    }
   }
 }
 
 async function openVisualisation(context, mode, resourceUri, options = {}) {
   const preserveFocus = Boolean(options.preserveFocus);
   log(`openVisualisation(mode=${mode}, uri=${resourceUri ? String(resourceUri) : "active"}, preserveFocus=${preserveFocus})`);
-  const doc = await resolveTargetDocument(resourceUri);
-  if (!doc) {
-    log("openVisualisation: no target document");
+
+  let targetUri = resolveTargetUri(resourceUri);
+  let turnDiff = options.turnDiff || null;
+
+  if (!targetUri) {
+    log("openVisualisation: no target URI");
     vscode.window.showWarningMessage("Open a Python file to visualise its control flow.");
     return;
   }
-  if (doc.uri.scheme !== "file") {
-    log(`openVisualisation: unsupported scheme ${doc.uri.scheme}`);
+  if (targetUri.scheme !== "file") {
+    log(`openVisualisation: unsupported scheme ${targetUri.scheme}`);
     vscode.window.showWarningMessage("Save the Python file to disk before visualising.");
     return;
   }
-  if (doc.languageId !== "python" && !doc.fileName.endsWith(".py")) {
-    log(`openVisualisation: non-python doc ${doc.fileName} (${doc.languageId})`);
-    vscode.window.showWarningMessage("Code Visualisation currently supports Python (.py) files.");
-    return;
+
+  // For turnDiff mode, allow files deleted in the turn without requiring openTextDocument.
+  if (mode === "turnDiff") {
+    if (!turnDiff) {
+      turnDiff = getTurnDiffForFile(targetUri.fsPath);
+    }
+    if (!targetUri.fsPath.endsWith(".py")) {
+      vscode.window.showWarningMessage("Code Visualisation currently supports Python (.py) files.");
+      return;
+    }
+  } else {
+    const doc = await resolveTargetDocument(resourceUri);
+    if (!doc) {
+      log("openVisualisation: no target document");
+      vscode.window.showWarningMessage("Open a Python file to visualise its control flow.");
+      return;
+    }
+    if (doc.languageId !== "python" && !doc.fileName.endsWith(".py")) {
+      log(`openVisualisation: non-python doc ${doc.fileName} (${doc.languageId})`);
+      vscode.window.showWarningMessage("Code Visualisation currently supports Python (.py) files.");
+      return;
+    }
+    targetUri = doc.uri;
   }
 
-  const key = `${mode}::${doc.uri.toString()}`;
+  const key = `${mode}::${targetUri.toString()}`;
   const existing = activePanels.get(key);
   if (existing) {
     log(`openVisualisation: revealing existing panel for ${key}`);
+    if (mode === "turnDiff" && turnDiff) {
+      existing.turnDiff = turnDiff;
+    }
     existing.panel.reveal(vscode.ViewColumn.Beside, preserveFocus);
-    await updatePanel(context, existing);
+    await updatePanel(context, existing, { preferDisk: Boolean(options.preferDisk) });
     return;
   }
 
-  const fileName = path.basename(doc.fileName);
+  const fileName = path.basename(targetUri.fsPath);
   const title =
-    mode === "diff" ? `CFG Diff: ${fileName}` : `CFG: ${fileName}`;
+    mode === "turnDiff"
+      ? `CFG Diff: ${fileName}`
+      : mode === "diff"
+        ? `CFG Diff (HEAD): ${fileName}`
+        : `CFG: ${fileName}`;
 
   log(`openVisualisation: creating new webview panel '${title}'`);
   const panel = vscode.window.createWebviewPanel(
@@ -266,20 +400,29 @@ async function openVisualisation(context, mode, resourceUri, options = {}) {
     }
   );
 
-  const entry = { panel, uri: doc.uri, mode };
+  /** @type {PanelEntry} */
+  const entry = {
+    panel,
+    uri: targetUri,
+    mode,
+    turnDiff,
+    renderSeq: 0,
+    disposed: false,
+  };
   activePanels.set(key, entry);
 
   panel.onDidDispose(() => {
+    entry.disposed = true;
     activePanels.delete(key);
   });
 
   panel.webview.onDidReceiveMessage((msg) => {
     if (msg && msg.type === "revealLine") {
-      revealLineRange(doc.uri, msg.startLine, msg.endLine);
+      revealLineRange(targetUri, msg.startLine, msg.endLine);
     }
   });
 
-  await updatePanel(context, entry);
+  await updatePanel(context, entry, { preferDisk: Boolean(options.preferDisk) });
 }
 
 function workspaceMatchesEvent(eventWorkspace) {
@@ -297,30 +440,54 @@ function workspaceMatchesEvent(eventWorkspace) {
   });
 }
 
-async function showDiffForFiles(context, files) {
-  const existingFiles = files.filter((f) => fs.existsSync(f));
-  if (existingFiles.length === 0) {
-    vscode.window.showInformationMessage("No changed Python files found on disk.");
+async function showDiffForFiles(context, files, mode = "turnDiff") {
+  const candidates =
+    mode === "turnDiff"
+      ? files.filter((f) => Boolean(getTurnDiffForFile(f)))
+      : files.filter((f) => fs.existsSync(f));
+
+  if (candidates.length === 0) {
+    vscode.window.showInformationMessage("No changed Python files found.");
     return;
   }
-  if (existingFiles.length === 1) {
-    await openVisualisation(context, "diff", vscode.Uri.file(existingFiles[0]));
+  if (candidates.length === 1) {
+    await openVisualisation(context, mode, vscode.Uri.file(candidates[0]));
     return;
   }
 
   const folders = vscode.workspace.workspaceFolders || [];
   const rootPath = folders.length > 0 ? folders[0].uri.fsPath : "";
   const picked = await vscode.window.showQuickPick(
-    existingFiles.map((filePath) => ({
+    candidates.map((filePath) => ({
       label: path.basename(filePath),
       description: rootPath ? path.relative(rootPath, filePath) : path.dirname(filePath),
       filePath,
     })),
-    { placeHolder: "Select a changed Python file to show its Control Flow Diff" }
+    {
+      placeHolder:
+        mode === "turnDiff"
+          ? "Select a Python file from the most recent turn to show its Control Flow Diff"
+          : "Select a changed Python file to show its Control Flow Diff",
+    }
   );
   if (picked) {
-    await openVisualisation(context, "diff", vscode.Uri.file(picked.filePath));
+    await openVisualisation(context, mode, vscode.Uri.file(picked.filePath));
   }
+}
+
+function updateStatusBarForLastTurn(statusBarItem) {
+  const files =
+    lastTurnEvent && Array.isArray(lastTurnEvent.files)
+      ? lastTurnEvent.files.filter((f) => Boolean(getTurnDiffForFile(f)))
+      : [];
+
+  if (files.length > 0) {
+    statusBarItem.text = `$(diff) Last Turn Diff (${files.length} .py)`;
+    statusBarItem.tooltip = `Show Control Flow Diff for the most recent turn with changes:\n${files.map((f) => path.basename(f)).join(", ")}`;
+    statusBarItem.show();
+    return true;
+  }
+  return false;
 }
 
 function getOnAssistantStopBehavior() {
@@ -336,6 +503,14 @@ function getOnAssistantStopBehavior() {
     if (explicit !== undefined) return explicit;
   }
   return "autoOpen";
+}
+
+function loadValidEventFromDisk() {
+  if (!fs.existsSync(TRIGGER_PATH)) return null;
+  const event = JSON.parse(fs.readFileSync(TRIGGER_PATH, "utf8"));
+  if (!event || typeof event.timestamp !== "number") return null;
+  if (!workspaceMatchesEvent(event.workspace)) return null;
+  return event;
 }
 
 async function handleStopHookEvent(context, statusBarItem) {
@@ -357,61 +532,72 @@ async function handleStopHookEvent(context, statusBarItem) {
 
   lastHandledEventTs = event.timestamp;
   const changedFiles = Array.isArray(event.files) ? event.files : [];
-  const revertedFiles = Array.isArray(event.revertedFiles) ? event.revertedFiles : [];
-  const allChanged = Array.isArray(event.allChangedFiles) ? event.allChangedFiles : changedFiles;
-  log(`handleStopHookEvent: ts=${event.timestamp} files=${JSON.stringify(changedFiles)} reverted=${JSON.stringify(revertedFiles)}`);
-
-  lastChangedPyFiles = allChanged;
-
-  // Refresh any already-open panels for changed OR reverted files immediately.
-  const touchedSet = new Set(
-    [...changedFiles, ...revertedFiles].map((f) => path.resolve(f))
-  );
-  for (const entry of activePanels.values()) {
-    if (touchedSet.has(path.resolve(entry.uri.fsPath))) {
-      updatePanel(context, entry);
-    }
-  }
-
-  // Update the status bar shortcut to reflect current dirty Python files.
-  if (allChanged.length > 0) {
-    statusBarItem.text = `$(diff) Control Flow Diff (${allChanged.length} .py)`;
-    statusBarItem.tooltip = `Show Control Flow Diff for changed Python files:\n${allChanged.map((f) => path.basename(f)).join(", ")}`;
-    statusBarItem.show();
-  } else {
-    statusBarItem.text = "$(diff) Control Flow Diff";
-    statusBarItem.tooltip = "Show Control Flow Diff";
-  }
+  const diffs = event.diffs && typeof event.diffs === "object" ? event.diffs : {};
+  log(`handleStopHookEvent: ts=${event.timestamp} files=${JSON.stringify(changedFiles)}`);
 
   if (changedFiles.length === 0) return;
 
+  lastTurnEvent = {
+    timestamp: event.timestamp,
+    workspace: event.workspace,
+    files: changedFiles,
+    diffs,
+  };
+
+  updateStatusBarForLastTurn(statusBarItem);
+
   const behavior = getOnAssistantStopBehavior();
   log(`handleStopHookEvent: behavior=${behavior}`);
+
+  const autoOpenTarget =
+    behavior === "autoOpen" && changedFiles.length > 0
+      ? path.resolve(changedFiles[0])
+      : null;
+
+  // Refresh any already-open panels for files changed in this turn.
+  // Skip the auto-open target's turnDiff panel here so openVisualisation doesn't render it twice.
+  const touchedSet = new Set(changedFiles.map((f) => path.resolve(f)));
+  for (const entry of activePanels.values()) {
+    const entryPath = path.resolve(entry.uri.fsPath);
+    if (!touchedSet.has(entryPath)) continue;
+    if (entry.mode === "turnDiff") {
+      entry.turnDiff = getTurnDiffForFile(entryPath);
+      if (autoOpenTarget && entryPath === autoOpenTarget) continue;
+    }
+    updatePanel(context, entry, { preferDisk: true });
+  }
+
   if (behavior === "off") return;
 
   if (behavior === "autoOpen") {
+    const firstFile = changedFiles[0];
+    const hasTurnDiff = Boolean(getTurnDiffForFile(firstFile));
     try {
-      await openVisualisation(context, "diff", vscode.Uri.file(changedFiles[0]), {
-        preserveFocus: false,
-      });
+      await openVisualisation(
+        context,
+        hasTurnDiff ? "turnDiff" : "diff",
+        vscode.Uri.file(firstFile),
+        { preserveFocus: false, preferDisk: true }
+      );
     } catch (err) {
       log(`handleStopHookEvent: openVisualisation failed: ${err.stack || err.message}`);
     }
     return;
   }
 
-  // Default: "notify" — show a concise button to open the Control Flow Diff.
+  // "notify" — show a concise button to open the Last Turn Control Flow Diff.
   const label =
     changedFiles.length === 1
-      ? `Python file changed: ${path.basename(changedFiles[0])}`
-      : `${changedFiles.length} Python files changed (${changedFiles.slice(0, 2).map((f) => path.basename(f)).join(", ")}${changedFiles.length > 2 ? ", …" : ""})`;
+      ? `Python file changed in last turn: ${path.basename(changedFiles[0])}`
+      : `${changedFiles.length} Python files changed in last turn (${changedFiles.slice(0, 2).map((f) => path.basename(f)).join(", ")}${changedFiles.length > 2 ? ", …" : ""})`;
 
   const choice = await vscode.window.showInformationMessage(
     label,
-    "Show Control Flow Diff"
+    "Show Last Turn Diff"
   );
-  if (choice === "Show Control Flow Diff") {
-    await showDiffForFiles(context, changedFiles);
+  if (choice === "Show Last Turn Diff") {
+    const hasTurnDiff = changedFiles.some((f) => Boolean(getTurnDiffForFile(f)));
+    await showDiffForFiles(context, changedFiles, hasTurnDiff ? "turnDiff" : "diff");
   }
 }
 
@@ -430,9 +616,9 @@ function writeFileIfChanged(filePath, content) {
 }
 
 /**
- * Automatically register (or disable) the Antigravity Stop lifecycle hook
- * plugin at `~/.gemini/config/plugins/code-visualisation/` so installing the
- * extension requires no manual hook setup.
+ * Automatically register (or disable) the Antigravity PreInvocation + Stop
+ * lifecycle hook plugin at `~/.gemini/config/plugins/code-visualisation/` so
+ * installing the extension requires no manual hook setup.
  */
 function syncAntigravityStopHook(context) {
   try {
@@ -450,18 +636,16 @@ function syncAntigravityStopHook(context) {
     const pluginJsonPath = path.join(ANTIGRAVITY_PLUGIN_DIR, "plugin.json");
     const hooksJsonPath = path.join(ANTIGRAVITY_PLUGIN_DIR, "hooks.json");
 
+    const preCmd = `${quoteShellArg(pythonPath)} ${quoteShellArg(stopHookPath)} --event pre-invocation`;
+    const stopCmd = `${quoteShellArg(pythonPath)} ${quoteShellArg(stopHookPath)} --event stop`;
+
     if (behavior === "off") {
       if (fs.existsSync(hooksJsonPath)) {
         const disabledHooks = {
           "code-visualisation-stop": {
             enabled: false,
-            Stop: [
-              {
-                type: "command",
-                command: `${quoteShellArg(pythonPath)} ${quoteShellArg(stopHookPath)}`,
-                timeout: 10,
-              },
-            ],
+            PreInvocation: [{ type: "command", command: preCmd, timeout: 10 }],
+            Stop: [{ type: "command", command: stopCmd, timeout: 10 }],
           },
         };
         writeFileIfChanged(hooksJsonPath, JSON.stringify(disabledHooks, null, 2) + "\n");
@@ -473,19 +657,14 @@ function syncAntigravityStopHook(context) {
       name: "code-visualisation",
       displayName: "Code Visualisation",
       description:
-        "Triggers the Antigravity IDE Control Flow Diff extension when the assistant finishes editing Python files.",
-      version: "0.1.0",
+        "Triggers the Antigravity IDE Control Flow Diff extension with per-turn diffs when the assistant finishes editing Python files.",
+      version: context.extension.packageJSON.version || "0.1.5",
     };
 
     const hooksConfig = {
       "code-visualisation-stop": {
-        Stop: [
-          {
-            type: "command",
-            command: `${quoteShellArg(pythonPath)} ${quoteShellArg(stopHookPath)}`,
-            timeout: 10,
-          },
-        ],
+        PreInvocation: [{ type: "command", command: preCmd, timeout: 10 }],
+        Stop: [{ type: "command", command: stopCmd, timeout: 10 }],
       },
     };
 
@@ -499,15 +678,28 @@ function syncAntigravityStopHook(context) {
 function startStopHookWatcher(context, statusBarItem) {
   try {
     fs.mkdirSync(TRIGGER_DIR, { recursive: true });
-    // Ignore stale events written before this IDE window started.
-    if (fs.existsSync(TRIGGER_PATH)) {
-      try {
-        const existing = JSON.parse(fs.readFileSync(TRIGGER_PATH, "utf8"));
-        if (existing && typeof existing.timestamp === "number") {
-          lastHandledEventTs = existing.timestamp;
+    // Load the most recent turn event (so manual status-bar/button clicks work
+    // right away) while marking its timestamp handled so we don't auto-pop on startup.
+    try {
+      const existing = loadValidEventFromDisk();
+      if (existing) {
+        lastHandledEventTs = existing.timestamp;
+        if (Array.isArray(existing.files) && existing.files.length > 0 && existing.diffs) {
+          lastTurnEvent = {
+            timestamp: existing.timestamp,
+            workspace: existing.workspace,
+            files: existing.files,
+            diffs: existing.diffs,
+          };
+          updateStatusBarForLastTurn(statusBarItem);
         }
-      } catch (_) {}
-    }
+      } else if (fs.existsSync(TRIGGER_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(TRIGGER_PATH, "utf8"));
+        if (raw && typeof raw.timestamp === "number") {
+          lastHandledEventTs = raw.timestamp;
+        }
+      }
+    } catch (_) {}
 
     let debounceTimer = null;
     const scheduleCheck = () => {
@@ -605,13 +797,14 @@ function activate(context) {
   context.subscriptions.push(statusBarItem);
 
   const updateStatusBarForEditor = (editor) => {
+    if (updateStatusBarForLastTurn(statusBarItem)) {
+      return;
+    }
     if (editor && (editor.document.languageId === "python" || editor.document.fileName.endsWith(".py"))) {
-      if (lastChangedPyFiles.length === 0) {
-        statusBarItem.text = "$(diff) Control Flow Diff";
-        statusBarItem.tooltip = `Show Control Flow Diff for ${path.basename(editor.document.fileName)}`;
-      }
+      statusBarItem.text = "$(diff) Control Flow Diff";
+      statusBarItem.tooltip = `Show Control Flow Diff for ${path.basename(editor.document.fileName)}`;
       statusBarItem.show();
-    } else if (lastChangedPyFiles.length === 0) {
+    } else {
       statusBarItem.hide();
     }
   };
@@ -621,32 +814,48 @@ function activate(context) {
     vscode.commands.registerCommand("codeVisualisation.showControlFlow", (uri) =>
       openVisualisation(context, "cfg", uri)
     ),
+    vscode.commands.registerCommand("codeVisualisation.showLastTurnDiff", async (uri) => {
+      const targetUri = resolveTargetUri(uri);
+      if (targetUri && targetUri.scheme === "file" && getTurnDiffForFile(targetUri.fsPath)) {
+        await openVisualisation(context, "turnDiff", targetUri);
+        return;
+      }
+      // Fall back to Git HEAD diff if the file has no recorded last-turn diff.
+      await openVisualisation(context, "diff", uri);
+    }),
     vscode.commands.registerCommand("codeVisualisation.showGitDiff", (uri) =>
       openVisualisation(context, "diff", uri)
     ),
     vscode.commands.registerCommand("codeVisualisation.showChangedDiff", async () => {
+      const turnFiles =
+        lastTurnEvent && Array.isArray(lastTurnEvent.files)
+          ? lastTurnEvent.files.filter((f) => Boolean(getTurnDiffForFile(f)))
+          : [];
+      if (turnFiles.length > 0) {
+        await showDiffForFiles(context, turnFiles, "turnDiff");
+        return;
+      }
+
       const liveChanged = getLiveChangedPythonFiles();
-      lastChangedPyFiles = liveChanged;
       const editor = vscode.window.activeTextEditor;
       if (liveChanged.length > 0) {
-        statusBarItem.text = `$(diff) Control Flow Diff (${liveChanged.length} .py)`;
-        statusBarItem.show();
-        await showDiffForFiles(context, liveChanged);
+        await showDiffForFiles(context, liveChanged, "diff");
       } else if (editor && (editor.document.languageId === "python" || editor.document.fileName.endsWith(".py"))) {
-        statusBarItem.text = "$(diff) Control Flow Diff";
         await openVisualisation(context, "diff", editor.document.uri);
       } else {
-        statusBarItem.text = "$(diff) Control Flow Diff";
-        vscode.window.showInformationMessage("No changed Python files found in this workspace.");
+        vscode.window.showInformationMessage("No recent Python turn diffs or git changes found in this workspace.");
       }
     }),
     vscode.window.registerUriHandler({
       handleUri(uri) {
         const params = new URLSearchParams(uri.query);
         const fileParam = params.get("file");
-        const mode = uri.path === "/cfg" ? "cfg" : "diff";
+        const mode = uri.path === "/cfg" ? "cfg" : uri.path === "/git-diff" ? "diff" : "turnDiff";
         if (fileParam) {
-          openVisualisation(context, mode, vscode.Uri.file(fileParam));
+          const target = vscode.Uri.file(fileParam);
+          const resolvedMode =
+            mode === "turnDiff" && !getTurnDiffForFile(fileParam) ? "diff" : mode;
+          openVisualisation(context, resolvedMode, target);
         }
       },
     }),
@@ -666,20 +875,21 @@ function activate(context) {
       }
       const docKey = doc.uri.toString();
       for (const entry of activePanels.values()) {
-        if (entry.uri.toString() === docKey) {
+        if (entry.mode !== "turnDiff" && entry.uri.toString() === docKey) {
           updatePanel(context, entry);
         }
       }
     })
   );
 
-  // Also refresh any open panel when its .py file changes on disk externally (e.g. git revert or assistant edit).
+  // Refresh open CFG / Git-HEAD diff panels when a .py file changes on disk externally.
+  // (turnDiff panels stay pinned to the most recent turn with a change until Stop updates them.)
   const pyWatcher = vscode.workspace.createFileSystemWatcher("**/*.py");
   const refreshOpenPanelsForUri = (uri) => {
     const targetPath = path.resolve(uri.fsPath);
     for (const entry of activePanels.values()) {
-      if (path.resolve(entry.uri.fsPath) === targetPath) {
-        updatePanel(context, entry);
+      if (entry.mode !== "turnDiff" && path.resolve(entry.uri.fsPath) === targetPath) {
+        updatePanel(context, entry, { preferDisk: true });
       }
     }
   };
